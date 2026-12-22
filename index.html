@@ -388,14 +388,29 @@
       return s.trim();
     }
 
+    // 括弧の外側にある区切り文字だけで分割する（（第2期・第3期）のような
+    // 注記内部の「・」で割れて注記断片が末尾に残るのを防ぐ）
+    function splitOutsideParens(s, sepChars) {
+      const parts = [];
+      let depth = 0, cur = "";
+      for (const ch of s) {
+        if (ch === "（" || ch === "(") depth++;
+        else if (ch === "）" || ch === ")") depth = Math.max(0, depth - 1);
+        if (depth === 0 && sepChars.includes(ch)) { parts.push(cur); cur = ""; continue; }
+        cur += ch;
+      }
+      parts.push(cur);
+      return parts;
+    }
+
     // 人名・会社名リストへの分割。括弧内の役割注記は落とす
     function splitNames(raw, opts) {
       const splitDot = opts && opts.splitDot;
       const cleaned = cleanWikiValue(raw);
       if (!cleaned) return [];
-      const sep = splitDot ? /[、,\n\/／・]/ : /[、,\n\/／]/;
+      const sepChars = splitDot ? "、,\n/／・" : "、,\n/／";
       const out = [];
-      cleaned.split(sep).forEach(part => {
+      splitOutsideParens(cleaned, sepChars).forEach(part => {
         let t = part.trim();
         // 行頭のラベル（原作：等）を落とす
         t = t.replace(/^[*#:・\s]+/, "");
@@ -406,6 +421,37 @@
         if (t && !isJunkToken(t) && !out.includes(t)) out.push(t);
       });
       return out;
+    }
+
+    // 「岡本学（第1期）<br />渋谷亮介（第2期第2クール・第3期）」のような
+    // 期注記付きスタッフ表記から、対象期に該当する名前だけを拾う。
+    // 期注記が無い名前は全期共通として扱う。
+    function parseAnnotatedNames(raw, seasonNum, opts) {
+      const splitDot = !opts || opts.splitDot !== false;
+      const cleaned = cleanWikiValue(raw);
+      if (!cleaned) return [];
+      const sepChars = splitDot ? "、,\n/／・" : "、,\n/／";
+      const out = [];
+      splitOutsideParens(cleaned, sepChars).forEach(part => {
+        let t = part.trim().replace(/^[*#:・\s]+/, "");
+        t = t.replace(/^(?:原作|作者|監督|シリーズディレクター|総監督|音楽|アニメーション制作|制作|製作|キャラクターデザイン|キャラデザ|ジャンル)\s*[:：]\s*/, "");
+        if (!t) return;
+        const annotations = [...t.matchAll(/[（(]([^）)]*)[）)]/g)].map(m => m[1]);
+        const seasonRefs = [];
+        annotations.forEach(a => {
+          for (const m of a.matchAll(/第\s*(\d+)\s*期/g)) seasonRefs.push(parseInt(m[1], 10));
+        });
+        if (seasonNum && seasonRefs.length > 0 && !seasonRefs.includes(seasonNum)) return;
+        t = t.replace(/[（(][^）)]*[）)]/g, "").trim().replace(/[。．]$/, "").trim();
+        if (t && !isJunkToken(t) && !out.includes(t)) out.push(t);
+      });
+      return out;
+    }
+
+    // タイトル比較用の正規化（全角！/半角!、空白、記号のゆれを吸収）
+    function normalizeTitleKey(s) {
+      return String(s || "").normalize("NFKC").toLowerCase()
+        .replace(/[^\p{L}\p{N}]/gu, "");
     }
 
     // ジャンルのクリーニング。戻り値 {genres, junkRemoved}
@@ -504,17 +550,25 @@
       musics: ["音楽", "音楽担当", "音楽プロデューサー"],
       studios: ["アニメーション制作", "制作会社", "アニメ制作", "制作スタジオ"],
       studiosFallback: ["製作会社", "制作", "製作"],
-      broadcast: ["放送期間", "放送日", "放映期間", "公開日", "上映期間", "配信期間"]
+      // 実記事のTVAnimeインフォボックスは「放送期間」ではなく
+      // 「放送開始」「放送終了」の2欄が標準（ふたりはプリキュア等で確認）
+      broadcast: ["放送開始", "放映開始", "配信開始", "放送期間", "放映期間",
+                  "配信期間", "公開日", "封切日", "上映期間", "発売日", "放送日"],
+      broadcastEnd: ["放送終了", "放映終了", "配信終了"]
     };
 
     // 放送期間文字列から開始年月とクールを取る
     function parseBroadcastPeriod(raw) {
       if (!raw) return null;
-      let s = cleanWikiValue(raw);
+      // 全角数字・全角記号を正規化。[[2004年]][[2月1日]] のような
+      // 分割リンクは cleanWikiValue で「2004年2月1日」に連結される
+      let s = cleanWikiValue(raw).normalize("NFKC");
       // 「2004年2月1日 - 2005年1月30日」の最初の日付が開始
       let m = s.match(/(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日/);
       let precision = "day";
+      if (!m) { m = s.match(/(\d{4})[\/\-.](\d{1,2})[\/\-.](\d{1,2})/); }
       if (!m) { m = s.match(/(\d{4})\s*年\s*(\d{1,2})\s*月/); precision = "month"; }
+      if (!m) { m = s.match(/(\d{4})[\/\-.](\d{1,2})(?![\/\-.]\d)/); precision = "month"; }
       if (!m) { m = s.match(/(\d{4})\s*年/); precision = "year"; }
       if (!m) return null;
       const year = parseInt(m[1], 10);
@@ -532,6 +586,65 @@
         seasonTag: quarter ? `${year} ${quarter}` : `${year}`,
         rawText: s.replace(/\n+/g, " ").trim()
       };
+    }
+
+    // 放送開始・放送終了欄を結合し、「第N期（第Mクール）：日付」の
+    // セグメントごとに分けて期単位に集約する。
+    // 例（無職転生）: 放送開始=第1期第1クール：2021年1月11日 /
+    //   放送終了=3月22日 第1期第2クール：2021年10月4日-… 第2期第1クール：2023年7月3日-…
+    // 戻り値: [{seasonNum, broadcasts:[parseBroadcastPeriod...], rawText}]
+    function broadcastSegments(params) {
+      const startRaw = getParam(params, FIELD_ALIASES.broadcast).value;
+      const endRaw = getParam(params, FIELD_ALIASES.broadcastEnd).value;
+      const combined = [startRaw, endRaw].filter(Boolean).join("\n");
+      if (!combined) return [];
+      const text = cleanWikiValue(combined).normalize("NFKC");
+      const labelRe = /第\s*(\d+)\s*期(?:\s*第\s*\d+\s*クール)?\s*[:：]?/g;
+      const labels = [...text.matchAll(labelRe)];
+      if (labels.length === 0) {
+        const b = parseBroadcastPeriod(text);
+        return b ? [{ seasonNum: null, broadcasts: [b], rawText: text.replace(/\n+/g, " ").trim() }] : [];
+      }
+      const segments = [];
+      // 最初のラベルより前に日付があれば、それは第1期の開始日
+      const prefix = text.slice(0, labels[0].index);
+      if (parseBroadcastPeriod(prefix) && parseInt(labels[0][1], 10) > 1) {
+        segments.push({ seasonNum: 1, text: prefix });
+      }
+      labels.forEach((m, i) => {
+        const from = m.index + m[0].length;
+        const to = i + 1 < labels.length ? labels[i + 1].index : text.length;
+        segments.push({ seasonNum: parseInt(m[1], 10), text: text.slice(from, to) });
+      });
+      // 期ごとに集約（分割クールは放送クールタグを複数持つ）
+      const bySeason = new Map();
+      segments.forEach(seg => {
+        const b = parseBroadcastPeriod(seg.text);
+        if (!bySeason.has(seg.seasonNum)) {
+          bySeason.set(seg.seasonNum, { seasonNum: seg.seasonNum, broadcasts: [], rawParts: [] });
+        }
+        const entry = bySeason.get(seg.seasonNum);
+        if (b && !entry.broadcasts.some(x => x.seasonTag === b.seasonTag)) entry.broadcasts.push(b);
+        const rawPart = seg.text.replace(/\n+/g, " ").trim();
+        if (rawPart) entry.rawParts.push(rawPart);
+      });
+      return [...bySeason.values()]
+        .sort((a, b) => a.seasonNum - b.seasonNum)
+        .map(e => ({ seasonNum: e.seasonNum, broadcasts: e.broadcasts, rawText: e.rawParts.join(" / ") }));
+    }
+
+    // タイトル欄の期別行を分ける。
+    // 例: 「けいおん!（第1期） / けいおん!!（第2期）」
+    //     「無職転生〜…〜（第1期）<br />無職転生II 〜…〜（第2期）<br />…」
+    function splitSeasonTitles(raw) {
+      const cleaned = cleanWikiValue(raw);
+      if (!cleaned) return [];
+      return cleaned.split(/\n|\s+\/\s+/)
+        .map(t => t.trim()).filter(Boolean)
+        .map(t => {
+          const m = t.match(/第\s*(\d+)\s*期/);
+          return { title: t, seasonNum: m ? parseInt(m[1], 10) : null };
+        });
     }
 
     function detectSeasonNum(title, idx, total) {
@@ -581,16 +694,44 @@
       const sharedAuthorsRaw = getParam(sharedParams, FIELD_ALIASES.authors).value;
 
       const boxes = animeBoxes.length > 0 ? animeBoxes : [null]; // null = 本文補助のみ
-      const works = boxes.map((box, idx) => {
+
+      // 1つのTVAnimeインフォボックスに複数期がまとめて書かれている記事
+      // （無職転生・けいおん!・ふたりはプリキュア等）を期別エントリに展開する
+      const headerTitles = splitSeasonTitles(
+        header ? getParam(header.params, FIELD_ALIASES.title).value : "");
+      const entries = [];
+      boxes.forEach(box => {
+        const params = box ? box.params : {};
+        const segments = box ? broadcastSegments(params) : [];
+        const boxTitles = splitSeasonTitles(getParam(params, FIELD_ALIASES.title).value);
+        const seasonTitles = boxTitles.length > 0 ? boxTitles : headerTitles;
+        const seasonNums = [...new Set([
+          ...segments.map(s => s.seasonNum).filter(n => n != null),
+          ...seasonTitles.map(t => t.seasonNum).filter(n => n != null)
+        ])].sort((a, b) => a - b);
+        if (seasonNums.length <= 1) {
+          entries.push({ box, seasonNum: seasonNums[0] || null, segment: segments[0] || null,
+                         titleLine: seasonTitles[0] ? seasonTitles[0].title : "" });
+        } else {
+          seasonNums.forEach(n => {
+            const t = seasonTitles.find(x => x.seasonNum === n)
+              || seasonTitles[n - 1] || null;
+            entries.push({ box, seasonNum: n,
+                           segment: segments.find(s => s.seasonNum === n) || null,
+                           titleLine: t ? t.title : "" });
+          });
+        }
+      });
+
+      const works = entries.map((entry, idx) => {
+        const box = entry.box;
         const params = box ? box.params : {};
         const notes = [];
 
-        const titleRaw = getParam(params, FIELD_ALIASES.title).value;
-        let title = cleanWikiValue(titleRaw) || pageTitle;
-        title = title.split("\n")[0].trim() || pageTitle;
-        const seasonNum = detectSeasonNum(title, idx, boxes.length);
-        if (boxes.length > 1 && seasonNum > 1 && !/第\s*\d+\s*期/.test(title) && title === pageTitle) {
-          title = `${title} (第${seasonNum}期)`;
+        let title = entry.titleLine || pageTitle;
+        const seasonNum = entry.seasonNum || detectSeasonNum(title, 0, 1);
+        if (entry.seasonNum && seasonNum > 1 && !/第\s*\d+\s*期/.test(title)) {
+          title = `${title.replace(/\s*\(アニメ\)$/, "")} (第${seasonNum}期)`;
         }
 
         // ジャンル（個別ボックス優先、なければ共通）
@@ -601,59 +742,69 @@
         // 原作者
         const authorsRaw = getParam(params, FIELD_ALIASES.authors).value || sharedAuthorsRaw
           || extractFromBodyText(wikitext, FIELD_ALIASES.authors);
-        const authors = splitNames(authorsRaw, { splitDot: true });
+        const authors = parseAnnotatedNames(authorsRaw, seasonNum);
 
         // 監督（複数役職が併記されていれば両方拾う）
         let directors = [];
         FIELD_ALIASES.directors.forEach(a => {
           if (params[a]) {
-            splitNames(params[a], { splitDot: true }).forEach(n => {
+            parseAnnotatedNames(params[a], seasonNum).forEach(n => {
               if (!directors.includes(n)) directors.push(n);
             });
           }
         });
         if (directors.length === 0) {
-          directors = splitNames(extractFromBodyText(wikitext, FIELD_ALIASES.directors), { splitDot: true });
+          directors = parseAnnotatedNames(extractFromBodyText(wikitext, FIELD_ALIASES.directors), seasonNum);
         }
 
         // キャラデザ（原案しか無い場合は原案で代用し注記）
-        let charaDesigns = splitNames(getParam(params, FIELD_ALIASES.charaDesigns).value, { splitDot: true });
+        let charaDesigns = parseAnnotatedNames(getParam(params, FIELD_ALIASES.charaDesigns).value, seasonNum);
         if (charaDesigns.length === 0) {
           const orig = getParam(params, FIELD_ALIASES.charaOriginal);
           if (orig.value) {
-            charaDesigns = splitNames(orig.value, { splitDot: true });
+            charaDesigns = parseAnnotatedNames(orig.value, seasonNum);
             if (charaDesigns.length) notes.push("キャラデザは「キャラクター原案」で代用しています");
           }
         }
         if (charaDesigns.length === 0) {
-          charaDesigns = splitNames(extractFromBodyText(wikitext, FIELD_ALIASES.charaDesigns), { splitDot: true });
+          charaDesigns = parseAnnotatedNames(extractFromBodyText(wikitext, FIELD_ALIASES.charaDesigns), seasonNum);
         }
 
         // 音楽
-        let musics = splitNames(getParam(params, FIELD_ALIASES.musics).value, { splitDot: true });
+        let musics = parseAnnotatedNames(getParam(params, FIELD_ALIASES.musics).value, seasonNum);
         if (musics.length === 0) {
-          musics = splitNames(extractFromBodyText(wikitext, FIELD_ALIASES.musics), { splitDot: true });
+          musics = parseAnnotatedNames(extractFromBodyText(wikitext, FIELD_ALIASES.musics), seasonNum);
         }
 
         // 制作会社（アニメーション制作を優先。製作は製作委員会が混ざるので最後の手段）
-        let studios = splitNames(getParam(params, FIELD_ALIASES.studios).value);
+        let studios = parseAnnotatedNames(getParam(params, FIELD_ALIASES.studios).value, seasonNum, { splitDot: false });
         if (studios.length === 0) {
           const fb = getParam(params, FIELD_ALIASES.studiosFallback);
           if (fb.value) {
-            studios = splitNames(fb.value);
+            studios = parseAnnotatedNames(fb.value, seasonNum, { splitDot: false });
             if (studios.length) notes.push(`制作会社は「${fb.key}」欄から取得（製作委員会が混ざる可能性）`);
           }
         }
         if (studios.length === 0) {
-          studios = splitNames(extractFromBodyText(wikitext, FIELD_ALIASES.studios));
+          studios = parseAnnotatedNames(extractFromBodyText(wikitext, FIELD_ALIASES.studios), seasonNum, { splitDot: false });
         }
 
-        // 放送クール
-        const broadcastRaw = getParam(params, FIELD_ALIASES.broadcast).value
-          || extractFromBodyText(wikitext, FIELD_ALIASES.broadcast);
-        const broadcast = parseBroadcastPeriod(broadcastRaw);
-        if (broadcast && broadcast.precision === "year") {
-          notes.push("放送開始月が不明のためクール（冬/春/夏/秋）は未設定です");
+        // 放送クール（期別セグメントから。分割クールは複数タグ）
+        let broadcast = null;
+        if (entry.segment && entry.segment.broadcasts.length > 0) {
+          const first = entry.segment.broadcasts[0];
+          broadcast = Object.assign({}, first, {
+            seasonTags: entry.segment.broadcasts.map(b => b.seasonTag),
+            rawText: entry.segment.rawText || first.rawText
+          });
+        } else {
+          const broadcastRaw = extractFromBodyText(wikitext, FIELD_ALIASES.broadcast);
+          const b = parseBroadcastPeriod(broadcastRaw);
+          if (b) broadcast = Object.assign({}, b, { seasonTags: [b.seasonTag] });
+        }
+        if (broadcast && entry.segment
+            && entry.segment.broadcasts.some(b => b.precision === "year")) {
+          notes.push("放送開始月が不明なクールがあるため、年だけのタグを含みます");
         }
 
         const wikiTitle = pageTitle.replace(/ /g, "_");
@@ -703,53 +854,119 @@
     // ============ 候補検索 ============
 
     function classifyCandidate(title, extract) {
-      const text = `${title} ${extract || ""}`;
+      const ex = extract || "";
       let media = "";
-      if (/映画|劇場版/.test(title) || /アニメ映画|劇場版アニメ/.test(extract || "")) media = "映画";
-      else if (/ゲーム/.test(title)) media = "ゲーム";
-      else if (/一覧/.test(title)) media = "一覧";
+      if (/一覧/.test(title)) media = "一覧";
+      else if (/映画|劇場版/.test(title) || /アニメ映画|劇場版アニメ/.test(ex)) media = "映画";
+      else if (/ゲーム/.test(title) || /(?:コンピュータ|音楽|カード|アーケード|リズム)ゲーム/.test(ex)) media = "ゲーム";
       else if (/シリーズ/.test(title)) media = "シリーズ";
-      else if (/テレビアニメ|TVアニメ/.test(extract || "")) media = "TVアニメ";
-      else if (/アニメ/.test(extract || "")) media = "アニメ";
-      else if (/漫画/.test(extract || "")) media = "漫画";
-      const yearMatch = (extract || "").match(/(?:19|20)\d{2}\s*年/);
+      else if (/テレビアニメ|TVアニメ/.test(ex)) {
+        // 原作記事（漫画・小説＋アニメ化）でも本命であることが多いので区別する
+        media = (/漫画|ライトノベル|小説/.test(ex) && /メディアミックス|原作/.test(ex))
+          ? "原作・TVアニメ" : "TVアニメ";
+      }
+      else if (/メディアミックス/.test(ex) && /漫画|ライトノベル|小説/.test(ex)) media = "原作・TVアニメ";
+      else if (/アニメ/.test(ex)) media = "アニメ";
+      else if (/漫画/.test(ex)) media = "漫画";
+      else if (/ライトノベル|小説/.test(ex)) media = "小説";
+      const yearMatch = ex.match(/(?:19|20)\d{2}\s*年/);
       const year = yearMatch ? yearMatch[0].replace(/\s/g, "") : "";
       return { media, year };
     }
 
+    // 派生記事（イメージソング・登場人物等）はキーワードに含まれない限り下げる
+    const DERIVATIVE_RE = /イメージソング|サウンドトラック|登場人物|ライブイベント|オフィシャル|主題歌|シングル|アルバム|エピソード|ディスコグラフィ/;
+
     function candidateScore(cand, keyword) {
       let score = 0;
-      const t = cand.title.toLowerCase(), k = keyword.toLowerCase();
-      if (t === k) score += 100;
-      else if (t.startsWith(k)) score += 40;
-      else if (t.includes(k)) score += 15;
+      const t = normalizeTitleKey(cand.title), k = normalizeTitleKey(keyword);
+      if (t && t === k) score += 200;
+      // 「葬送のフリーレン (アニメ)」のようなアニメ別記事は原作記事より優先
+      else if (t && t === k + "アニメ") score += 230;
+      else if (k && t.startsWith(k)) score += 40 + Math.max(0, 20 - (t.length - k.length) * 2);
+      else if (k && t.includes(k)) score += 35;
+      else if (t && k.includes(t)) score += 20;
+      if (cand.fromPrefix) score += 5; // タイトル前方一致で見つかった候補
+      if (typeof cand._order === "number") score += Math.max(0, 20 - cand._order);
       if (cand.media === "TVアニメ") score += 30;
+      else if (cand.media === "原作・TVアニメ") score += 25;
       else if (cand.media === "アニメ") score += 15;
       else if (cand.media === "映画" && !/映画|劇場/.test(keyword)) score -= 10;
       else if (cand.media === "ゲーム" && !/ゲーム/.test(keyword)) score -= 25;
       else if (cand.media === "シリーズ") score -= 20;
       else if (cand.media === "一覧") score -= 30;
-      else if (cand.media === "漫画" && !/漫画/.test(keyword)) score -= 10;
+      else if ((cand.media === "漫画" || cand.media === "小説") && !/漫画|小説/.test(keyword)) score -= 10;
+      if (DERIVATIVE_RE.test(cand.title) && !DERIVATIVE_RE.test(keyword)) score -= 70;
       return score;
     }
 
+    // タイトルがキーワードと実質的に関係しているか（該当なし判定用）
+    function candidateRelevant(cand, keyword) {
+      const t = normalizeTitleKey(cand.title), k = normalizeTitleKey(keyword);
+      if (!t || !k) return false;
+      return t.includes(k) || (t.length >= 2 && k.includes(t));
+    }
+
+    async function fetchJsonWithRetry(url) {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          const res = await fetch(url);
+          if (res.ok) return await res.json();
+        } catch (e) { /* リトライ */ }
+      }
+      return null;
+    }
+
     async function fetchCandidatesFromWiki(keyword) {
-      const params = new URLSearchParams({
+      // 全文検索だけでは「名探偵プリキュア!」のように実在する記事が
+      // 上位24件に入らないことがあるため、タイトル前方一致検索とマージする
+      const searchParams = new URLSearchParams({
         action: "query", format: "json", origin: "*",
         generator: "search", gsrsearch: keyword, gsrlimit: "24", gsrnamespace: "0",
         prop: "extracts", exintro: "1", explaintext: "1", exchars: "400", exlimit: "max"
       });
-      const res = await fetch(`${WIKI_API}?${params}`);
-      const data = await res.json();
-      const pages = data && data.query && data.query.pages
-        ? Object.values(data.query.pages) : [];
-      const cands = pages
-        .sort((a, b) => (a.index || 0) - (b.index || 0))
-        .map(p => {
-          const { media, year } = classifyCandidate(p.title, p.extract || "");
-          return { title: p.title, media, year };
-        });
-      cands.forEach((c, i) => { c._order = i; c._score = candidateScore(c, keyword); });
+      const prefixParams = new URLSearchParams({
+        action: "query", format: "json", origin: "*",
+        list: "prefixsearch", pssearch: keyword, pslimit: "10", psnamespace: "0"
+      });
+      const [searchRes, prefixRes] = await Promise.all([
+        fetchJsonWithRetry(`${WIKI_API}?${searchParams}`),
+        fetchJsonWithRetry(`${WIKI_API}?${prefixParams}`)
+      ]);
+      const byTitle = new Map();
+      const pages = searchRes && searchRes.query && searchRes.query.pages
+        ? Object.values(searchRes.query.pages) : [];
+      pages.sort((a, b) => (a.index || 0) - (b.index || 0)).forEach((p, i) => {
+        byTitle.set(p.title, { title: p.title, extract: p.extract || "", _order: i, fromPrefix: false });
+      });
+      const prefixTitles = (prefixRes && prefixRes.query && prefixRes.query.prefixsearch
+        ? prefixRes.query.prefixsearch : []).map(x => x.title);
+      const missing = prefixTitles.filter(t => !byTitle.has(t));
+      prefixTitles.forEach(t => {
+        if (byTitle.has(t)) byTitle.get(t).fromPrefix = true;
+        else byTitle.set(t, { title: t, extract: "", _order: 24, fromPrefix: true });
+      });
+      // 前方一致で増えた分の冒頭文を取得して媒体・年を表示できるようにする
+      if (missing.length > 0) {
+        try {
+          const exParams = new URLSearchParams({
+            action: "query", format: "json", origin: "*",
+            titles: missing.slice(0, 20).join("|"),
+            prop: "extracts", exintro: "1", explaintext: "1", exchars: "400", exlimit: "max"
+          });
+          const exRes = await fetch(`${WIKI_API}?${exParams}`).then(r => r.json());
+          const exPages = exRes && exRes.query && exRes.query.pages
+            ? Object.values(exRes.query.pages) : [];
+          exPages.forEach(p => {
+            if (byTitle.has(p.title)) byTitle.get(p.title).extract = p.extract || "";
+          });
+        } catch (e) { /* 冒頭文なしでも候補としては出す */ }
+      }
+      const cands = [...byTitle.values()].map(c => {
+        const { media, year } = classifyCandidate(c.title, c.extract);
+        return { title: c.title, media, year, _order: c._order, fromPrefix: c.fromPrefix };
+      });
+      cands.forEach(c => { c._score = candidateScore(c, keyword); c._relevant = candidateRelevant(c, keyword); });
       cands.sort((a, b) => (b._score - a._score) || (a._order - b._order));
       return cands;
     }
@@ -793,11 +1010,21 @@
         resultsDiv.innerHTML = "";
         candContainer.style.display = "block";
 
+        // タイトルがキーワードと関係する候補が1件も無ければ「該当なし」として案内する
+        // （存在しない作品名でも全文検索は無関係な記事を返してくるため）
+        const hasRelevant = candidates.some(c => c._relevant);
+        const header = candContainer.querySelector(".candidates-header");
+        if (header) {
+          header.textContent = hasRelevant
+            ? "該当しそうなタイトルを選択してください（放送年・媒体は記事冒頭からの推定）："
+            : `「${keyword}」に該当する作品は見つかりませんでした。以下は関連しそうな記事です（作品名の表記を確認してください）：`;
+        }
+
         candidates.forEach(cand => {
           const chip = document.createElement("button");
           chip.type = "button";
           chip.className = "candidate-chip" +
-            ((cand.media === "ゲーム" || cand.media === "一覧" || cand.media === "シリーズ") ? " dim" : "");
+            ((!hasRelevant || cand.media === "ゲーム" || cand.media === "一覧" || cand.media === "シリーズ") ? " dim" : "");
           const meta = [cand.year, cand.media].filter(Boolean).join("・");
           chip.innerHTML = escapeHtml(cand.title) +
             (meta ? `<span class="candidate-meta">${escapeHtml(meta)}</span>` : "");
@@ -809,12 +1036,16 @@
           candList.appendChild(chip);
         });
 
-        // 候補の先頭がキーワードと完全一致している場合は即時自動選択
-        const exactIdx = candidates.findIndex(c => c.title.toLowerCase() === keyword.toLowerCase());
+        // キーワードと完全一致（！/!等のゆれ込み）する候補があれば即時自動選択
+        const kwKey = normalizeTitleKey(keyword);
+        const exactIdx = candidates.findIndex(c => {
+          const t = normalizeTitleKey(c.title);
+          return t === kwKey || t === kwKey + "アニメ";
+        });
         if (exactIdx >= 0) {
           candList.children[exactIdx].classList.add("active");
           loadDetails(candidates[exactIdx].title);
-        } else if (candidates.length === 1) {
+        } else if (candidates.length === 1 && candidates[0]._relevant) {
           candList.children[0].classList.add("active");
           loadDetails(candidates[0].title);
         }
@@ -873,7 +1104,8 @@
       const firstItem = currentResults[0];
 
       cardStates = currentResults.map(item => ({
-        seasons: item.broadcast ? [item.broadcast.seasonTag] : [],
+        seasons: item.broadcast
+          ? [...(item.broadcast.seasonTags || [item.broadcast.seasonTag])] : [],
         genres: [...(item.genres || [])],
         selectedQuarter: item.broadcast ? item.broadcast.quarter : "",
         hasSeason1Tag: false,
@@ -1179,9 +1411,11 @@
     // Nodeでの単体テスト用（ブラウザでは無効）
     if (typeof module !== "undefined" && module.exports) {
       module.exports = {
-        cleanWikiValue, splitNames, cleanGenres, parseTemplates,
-        parseBroadcastPeriod, extractWorksFromWikitext, normalizeGasWork,
-        workWarnings, classifyCandidate, candidateScore
+        cleanWikiValue, splitNames, parseAnnotatedNames, normalizeTitleKey,
+        cleanGenres, parseTemplates, parseBroadcastPeriod, broadcastSegments,
+        splitSeasonTitles, extractWorksFromWikitext, normalizeGasWork,
+        workWarnings, classifyCandidate, candidateScore, candidateRelevant,
+        fetchCandidatesFromWiki
       };
     }
   </script>
