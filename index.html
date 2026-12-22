@@ -294,11 +294,23 @@
     }
     .status-msg { font-weight: bold; font-size: 0.95rem; }
     .notice-msg { font-size: 0.95rem; color: #555; padding: 12px 0; }
+    /* 取得経路・失敗理由のデバッグ表示（フォールバックを黙らせない） */
+    .debug-panel {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.75rem; color: #555; background: #f0f0ee;
+      border: 1px solid #ddd; border-radius: 6px;
+      padding: 6px 10px; margin-bottom: 12px;
+      white-space: pre-wrap; word-break: break-all;
+    }
+    .debug-panel .debug-error { color: #c92a2a; font-weight: bold; }
   </style>
 </head>
 <body>
 
-  <h1>アニメ情報 Notion 登録 (Wikipedia照会ツール)</h1>
+  <h1>アニメ情報 Notion 登録 (Wikipedia照会ツール) <span id="appVersion" style="font-size:0.75rem;color:#888;font-weight:normal;"></span></h1>
+
+  <!-- 取得経路デバッグ表示: Wikipedia直接取得かGASフォールバックか、失敗理由を常時表示 -->
+  <div id="debugPanel" class="debug-panel">取得経路: 未検索</div>
 
   <div class="search-box">
     <input type="text" id="keyword" placeholder="作品名を入力（例: けいおん！、ヤニねこ、プリキュア）" onkeydown="if(event.key==='Enter') searchCandidates();">
@@ -318,6 +330,29 @@
     // ブラウザから直接叩き、インフォボックスを優先パースする（精度改善のため）。
     const GAS_URL = "https://script.google.com/macros/s/AKfycbwUHgNqoOqw3vGTDbTVfiQUq6Ot_kZu6pc0IOAAQ0R6YDmmBCK7FxgYynrCspRWTxF6dw/exec";
     const WIKI_API = "https://ja.wikipedia.org/w/api.php";
+    // キャッシュで古い版が動いていないか画面で判別できるよう版数を表示する
+    const APP_VERSION = "改修版3 (2026-12-22)";
+
+    // 取得経路と失敗理由を画面に残す。フォールバックが黙って
+    // 古い挙動（放送クール未取得等）になるのを防ぐための表示。
+    const debugLines = [];
+    function debugLog(msg, isError) {
+      debugLines.push((isError ? "✗ " : "・") + msg);
+      if (debugLines.length > 6) debugLines.shift();
+      const panel = typeof document !== "undefined" && document.getElementById("debugPanel");
+      if (panel) {
+        panel.innerHTML = debugLines.map(l =>
+          l.startsWith("✗")
+            ? `<span class="debug-error">${escapeHtml(l)}</span>`
+            : escapeHtml(l)).join("\n");
+      }
+      if (typeof console !== "undefined") console[isError ? "error" : "log"]("[anime-notion]", msg);
+    }
+    if (typeof document !== "undefined") {
+      const v = document.getElementById("appVersion");
+      if (v) v.textContent = APP_VERSION;
+      debugLog(`版数: ${APP_VERSION}（この表示が無ければ古いキャッシュです。スーパーリロードしてください）`);
+    }
 
     let currentResults = [];
     let cardStates = [];
@@ -907,14 +942,43 @@
       return t.includes(k) || (t.length >= 2 && k.includes(t));
     }
 
-    async function fetchJsonWithRetry(url) {
+    // JSONPフォールバック。fetchがCORS・拡張機能等で塞がれても
+    // Wikipedia APIは callback 指定でscriptタグ経由取得できる。
+    function fetchJsonp(url, timeoutMs) {
+      return new Promise((resolve, reject) => {
+        if (typeof document === "undefined") { reject(new Error("JSONP不可（document無し）")); return; }
+        const cbName = "__wikiCb" + Math.random().toString(36).slice(2);
+        const script = document.createElement("script");
+        const timer = setTimeout(() => { cleanup(); reject(new Error("JSONPタイムアウト")); }, timeoutMs || 15000);
+        function cleanup() {
+          clearTimeout(timer);
+          delete window[cbName];
+          script.remove();
+        }
+        window[cbName] = data => { cleanup(); resolve(data); };
+        script.onerror = () => { cleanup(); reject(new Error("JSONP読込エラー")); };
+        script.src = url + (url.includes("?") ? "&" : "?") + "callback=" + cbName;
+        document.head.appendChild(script);
+      });
+    }
+
+    // 失敗を握り潰さず理由付きで投げる。fetch失敗時はJSONPも試す。
+    async function fetchJsonWithRetry(url, label) {
+      let lastErr = null;
       for (let attempt = 0; attempt < 2; attempt++) {
         try {
           const res = await fetch(url);
-          if (res.ok) return await res.json();
-        } catch (e) { /* リトライ */ }
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          return await res.json();
+        } catch (e) { lastErr = e; }
       }
-      return null;
+      try {
+        const data = await fetchJsonp(url);
+        debugLog(`${label || "Wikipedia API"}: fetch失敗（${lastErr && lastErr.message}）→ JSONPで取得成功`);
+        return data;
+      } catch (e2) {
+        throw new Error(`${label || "Wikipedia API"}取得失敗: fetch=${lastErr && lastErr.message} / JSONP=${e2.message}`);
+      }
     }
 
     async function fetchCandidatesFromWiki(keyword) {
@@ -929,10 +993,17 @@
         action: "query", format: "json", origin: "*",
         list: "prefixsearch", pssearch: keyword, pslimit: "10", psnamespace: "0"
       });
-      const [searchRes, prefixRes] = await Promise.all([
-        fetchJsonWithRetry(`${WIKI_API}?${searchParams}`),
-        fetchJsonWithRetry(`${WIKI_API}?${prefixParams}`)
+      const [searchSettled, prefixSettled] = await Promise.allSettled([
+        fetchJsonWithRetry(`${WIKI_API}?${searchParams}`, "候補検索(全文)"),
+        fetchJsonWithRetry(`${WIKI_API}?${prefixParams}`, "候補検索(前方一致)")
       ]);
+      if (searchSettled.status === "rejected" && prefixSettled.status === "rejected") {
+        throw new Error(`Wikipedia候補検索に失敗: ${searchSettled.reason.message} / ${prefixSettled.reason.message}`);
+      }
+      if (searchSettled.status === "rejected") debugLog(`全文検索のみ失敗（前方一致で継続）: ${searchSettled.reason.message}`, true);
+      if (prefixSettled.status === "rejected") debugLog(`前方一致検索のみ失敗（全文検索で継続）: ${prefixSettled.reason.message}`, true);
+      const searchRes = searchSettled.status === "fulfilled" ? searchSettled.value : null;
+      const prefixRes = prefixSettled.status === "fulfilled" ? prefixSettled.value : null;
       const byTitle = new Map();
       const pages = searchRes && searchRes.query && searchRes.query.pages
         ? Object.values(searchRes.query.pages) : [];
@@ -954,7 +1025,7 @@
             titles: missing.slice(0, 20).join("|"),
             prop: "extracts", exintro: "1", explaintext: "1", exchars: "400", exlimit: "max"
           });
-          const exRes = await fetch(`${WIKI_API}?${exParams}`).then(r => r.json());
+          const exRes = await fetchJsonWithRetry(`${WIKI_API}?${exParams}`, "候補冒頭文");
           const exPages = exRes && exRes.query && exRes.query.pages
             ? Object.values(exRes.query.pages) : [];
           exPages.forEach(p => {
@@ -975,7 +1046,11 @@
       const res = await fetch(`${GAS_URL}?action=get_candidates&keyword=${encodeURIComponent(keyword)}`);
       const data = await res.json();
       if (data.status !== "success" || !data.candidates) return [];
-      return data.candidates.map(title => ({ title, media: "", year: "" }));
+      // _relevant未設定だと該当なし判定が常に「該当なし」になるため必ず付ける
+      return data.candidates.map((title, i) => ({
+        title, media: "", year: "", _order: i, fromPrefix: false,
+        _relevant: candidateRelevant({ title }, keyword), _source: "gas"
+      }));
     }
 
     // ステップ1: 候補タイトル一覧を取得
@@ -995,10 +1070,21 @@
 
       try {
         let candidates = [];
+        let wikiError = null;
         try {
           candidates = await fetchCandidatesFromWiki(keyword);
-        } catch (e) { candidates = []; }
-        if (candidates.length === 0) candidates = await fetchCandidatesFromGas(keyword);
+          debugLog(`候補検索: Wikipedia直接取得で${candidates.length}件`);
+        } catch (e) {
+          wikiError = e;
+          candidates = [];
+          debugLog(`候補検索: ${e.message} → GASフォールバック（候補の年・媒体表示なし）`, true);
+        }
+        if (candidates.length === 0) {
+          candidates = await fetchCandidatesFromGas(keyword);
+          if (candidates.length > 0 && !wikiError) {
+            debugLog("候補検索: Wikipediaで0件のためGASフォールバック", true);
+          }
+        }
 
         searchBtn.disabled = false;
 
@@ -1013,11 +1099,13 @@
         // タイトルがキーワードと関係する候補が1件も無ければ「該当なし」として案内する
         // （存在しない作品名でも全文検索は無関係な記事を返してくるため）
         const hasRelevant = candidates.some(c => c._relevant);
+        const fromGas = candidates.some(c => c._source === "gas");
         const header = candContainer.querySelector(".candidates-header");
         if (header) {
-          header.textContent = hasRelevant
+          header.textContent = (hasRelevant
             ? "該当しそうなタイトルを選択してください（放送年・媒体は記事冒頭からの推定）："
-            : `「${keyword}」に該当する作品は見つかりませんでした。以下は関連しそうな記事です（作品名の表記を確認してください）：`;
+            : `「${keyword}」に該当する作品は見つかりませんでした。以下は関連しそうな記事です（作品名の表記を確認してください）：`)
+            + (fromGas ? " ※Wikipedia直接取得に失敗しGAS経由の候補です（詳細は上部デバッグ表示）" : "");
         }
 
         candidates.forEach(cand => {
@@ -1063,25 +1151,36 @@
 
       try {
         let works = null;
+        let wikiError = null;
         try {
           const params = new URLSearchParams({
             action: "parse", format: "json", origin: "*",
             page: selectedTitle, prop: "wikitext", redirects: "1"
           });
-          const res = await fetch(`${WIKI_API}?${params}`);
-          const data = await res.json();
+          const data = await fetchJsonWithRetry(`${WIKI_API}?${params}`, "記事取得(parse)");
+          if (data && data.error) throw new Error(`Wikipedia APIエラー: ${data.error.info || data.error.code}`);
           const wikitext = data && data.parse && data.parse.wikitext
             ? data.parse.wikitext["*"] : "";
           const pageTitle = (data && data.parse && data.parse.title) || selectedTitle;
-          if (wikitext) works = extractWorksFromWikitext(pageTitle, wikitext);
-        } catch (e) { works = null; }
+          if (!wikitext) throw new Error("wikitextが空でした");
+          works = extractWorksFromWikitext(pageTitle, wikitext);
+          debugLog(`詳細取得: Wikipedia直接抽出で${works.length}カード（放送クール取得: ${works.filter(w => w.broadcast).length}/${works.length}）`);
+        } catch (e) {
+          wikiError = e;
+          works = null;
+          debugLog(`詳細取得: ${e.message} → GASフォールバック（放送クール等が欠ける可能性）`, true);
+        }
 
-        // Wikipedia直接抽出で何も取れなければ従来GASへフォールバック
+        // Wikipedia直接抽出で何も取れなければ従来GASへフォールバック。
+        // その場合は理由を各カードの警告に必ず残す（黙って古い挙動にしない）。
         if (!works || works.length === 0) {
           const res = await fetch(`${GAS_URL}?action=get_details&title=${encodeURIComponent(selectedTitle)}`);
           const data = await res.json();
           if (data.status === "success" && data.data && data.data.length > 0) {
             works = data.data.map(item => normalizeGasWork(item, selectedTitle));
+            const reason = wikiError ? wikiError.message : "Wikipedia抽出結果が0件";
+            works.forEach(w => w.notes.unshift(
+              `⚠ Wikipedia直接取得に失敗したためGAS経由の結果です（放送クール・期別分割が欠ける可能性）: ${reason}`));
           }
         }
 
